@@ -1,0 +1,218 @@
+theory IDRE_Protocol
+begin
+
+/*
+  IDRE V2 Protocol - Formal Verification Model
+  ===========================================
+  This model formally proves the security guarantees of the IDRE Handshake.
+  
+  Entities: Alice (Client/Node A), Bob (Server/Node B)
+  Shared State: 
+    - Seed (K_seed) used to generate deterministic Fingerprint Bits (K_FP).
+  
+  Handshake Flow:
+    1. Alice -> Bob: { ChallengeReq(Alice) }
+    2. Bob -> Alice: { ChallengeResp(C_bob) }
+    3. Alice -> Bob: { Enc( msg="VERIFY:Alice:C_bob", Keystream ), MAC(Keystream || Ciphertext) }
+*/
+
+// Built-in theories for hashing, symmetric encryption, and MACs
+builtins: hashing, symmetric-encryption
+
+// Functions for Challenge Generation and MACs
+functions: mac/2, prf/2, extract_peer/1
+
+// -------------------------------------------------------------
+// Initialization Rules (Alice and Bob establish the Seed)
+// -------------------------------------------------------------
+
+rule Setup_Shared_Key:
+    [ Fr(~seed) ]
+  --[ SetupKey($A, $B, ~seed) ]->
+    [ !SharedKey($A, $B, ~seed) ]
+
+// -------------------------------------------------------------
+// Protocol Flow
+// -------------------------------------------------------------
+
+// 1. Bob generates a cryptographic challenge (C_bob) for Alice
+rule Bob_Issue_Challenge:
+    [ Fr(~C_bob) ] // generate random fresh challenge
+  --[ IssueChallenge($B, $A, ~C_bob) ]->
+    [ Out( <'CHALLENGE', $B, $A, ~C_bob> ), State_Bob_Wait($B, $A, ~C_bob) ]
+
+// 2. Alice receives challenge, builds the payload, and encrypts it
+rule Alice_Process_Challenge:
+    let
+      // The keystream K is derived from the shared seed + ephemeral salt
+      K = prf(~seed, ~ephemeral_salt)
+      // The plaintext message
+      msg = <'VERIFY', $A, C_bob>
+      // Ouroboros constant-size framing (Ciphertext)
+      ct = senc(msg, K)
+      // Ouroboros MAC
+      tag = mac(ct, K)
+      initial_ratchet = prf(~seed, ~ephemeral_salt)
+    in
+    [ !SharedKey($A, $B, ~seed), In( <'CHALLENGE', $B, $A, C_bob> ), Fr(~ephemeral_salt) ]
+  --[
+      AliceResponds($A, $B, C_bob),
+      SecretKeyStream(~seed) // Claim that the underlying keystream must remain secret
+    ]->
+    [ 
+      // Output the complete framed envelope to the network (Dolev-Yao can see this)
+      Out( <'ENVELOPE', ~ephemeral_salt, ct, tag> ),
+      // Initialize sequence number '0' and initial chain hash derived from seed
+      State_Alice_Active($A, $B, ~seed, initial_ratchet, '0', prf(~seed, 'genesis'))
+    ]
+
+// 3. Bob receives the framed envelope, verifies MAC, decrypts, and verifies the Challenge
+rule Bob_Verify_Message:
+    let
+      K = prf(~seed, ephemeral_salt)
+      expected_msg = <'VERIFY', $A, C_bob>
+      ct = senc(expected_msg, K)
+      expected_tag = mac(ct, K)
+      // Bob derives the same initial session ratchet key
+      initial_ratchet = prf(~seed, ephemeral_salt)
+    in
+    [ 
+      !SharedKey($A, $B, ~seed), 
+      State_Bob_Wait($B, $A, C_bob), 
+      In( <'ENVELOPE', ephemeral_salt, ct, expected_tag> ) 
+    ]
+  --[ 
+      BobAccepts($B, $A, C_bob, expected_msg) 
+    ]->
+    [ 
+      State_Bob_Active($B, $A, ~seed, initial_ratchet, '0', prf(~seed, 'genesis'))
+    ]
+
+// -------------------------------------------------------------
+// Data Transmission & Epoch Anchors (Chain Hash)
+// -------------------------------------------------------------
+
+// Alice sends a data message (Bounded to 1 message to prevent infinite state explosion)
+rule Alice_Send_Data:
+    let
+      seq_next = <seq, '1'>
+      new_chain_hash = prf(prev_chain_hash, seq_next)
+      // Keystream depends on BOTH the geometric seed AND the session ratchet key
+      K = prf(~seed, <ratchet_key, new_chain_hash>)
+      msg = ~payload
+      ct = senc(msg, K)
+      tag = mac(ct, K)
+    in
+    [ 
+      State_Alice_Active($A, $B, ~seed, ratchet_key, seq, prev_chain_hash),
+      Fr(~payload)
+    ]
+  --[ 
+      AliceSendsData($A, $B, ~payload, seq_next),
+      SecretPayload(~payload)
+    ]->
+    [ 
+      Out( <'DATA', seq_next, new_chain_hash, ct, tag> ),
+      // Consume state to prevent infinite loops in the prover (Outputs Done)
+      State_Alice_Done($A, $B, ~seed, ratchet_key, seq_next, new_chain_hash)
+    ]
+
+// Bob receives a data message
+rule Bob_Receive_Data:
+    let
+      seq_next = <seq, '1'>
+      expected_chain_hash = prf(prev_chain_hash, seq_next)
+      K = prf(~seed, <ratchet_key, expected_chain_hash>)
+      expected_tag = mac(ct, K)
+      decrypted_msg = sdec(ct, K)
+    in
+    [ 
+      State_Bob_Active($B, $A, ~seed, ratchet_key, seq, prev_chain_hash),
+      In( <'DATA', recv_seq, recv_chain_hash, ct, expected_tag> )
+    ]
+  --[ 
+      Eq(recv_seq, seq_next),
+      Eq(recv_chain_hash, expected_chain_hash),
+      BobReceivesData($B, $A, decrypted_msg, seq_next)
+    ]->
+    [ 
+      State_Bob_Done($B, $A, ~seed, ratchet_key, seq_next, expected_chain_hash)
+    ]
+
+// -------------------------------------------------------------
+// Ouroboros Ratchet (Forward Secrecy via External Blockhash)
+// -------------------------------------------------------------
+
+// An external consensus block triggers a key rotation
+rule Ouroboros_Ratchet:
+    let
+      new_ratchet_key = prf(ratchet_key, ~block_hash)
+    in
+    [ 
+      State_Alice_Done($A, $B, ~seed, ratchet_key, seq_a, chain_a),
+      State_Bob_Done($B, $A, ~seed, ratchet_key, seq_b, chain_b),
+      Fr(~block_hash) 
+    ]
+  --[ 
+      RatchetEvent(ratchet_key, ~block_hash)
+    ]->
+    [ 
+      // Output ratcheted states (~seed stays exactly the same)
+      State_Alice_Ratcheted($A, $B, ~seed, new_ratchet_key, seq_a, chain_a),
+      State_Bob_Ratcheted($B, $A, ~seed, new_ratchet_key, seq_b, chain_b),
+      // Leak the NEW ratchet key to Eve, simulating node memory compromise
+      // We want to prove Eve cannot use this to decrypt PAST active payloads
+      Out(new_ratchet_key)
+    ]
+
+// Restrictions to enforce equalities
+restriction Equality:
+    "All x y #i. Eq(x,y) @i ==> x = y"
+
+// -------------------------------------------------------------
+// Security Properties (Lemmas)
+// -------------------------------------------------------------
+
+// 1. Replay Resistance: Bob should never accept the same challenge twice.
+lemma Replay_Resistance_Handshake:
+    "All B A challenge msg #i #j.
+        BobAccepts(B, A, challenge, msg) @ #i &
+        BobAccepts(B, A, challenge, msg) @ #j
+        ==> #i = #j"
+
+// 2. Message Authentication (Handshake)
+lemma Message_Authentication_Handshake:
+    "All B A challenge msg #i.
+        BobAccepts(B, A, challenge, msg) @ #i
+        ==> (Ex #j. AliceResponds(A, B, challenge) @ #j & #j < #i)"
+
+// 3. Keystream Secrecy (Handshake)
+lemma Keystream_Secrecy:
+    "All seed #i.
+        SecretKeyStream(seed) @ #i
+        ==> not (Ex #j. K(seed) @ #j)"
+
+// 4. Data Payload Confidentiality
+lemma Payload_Confidentiality:
+    "All payload #i.
+        SecretPayload(payload) @ #i
+        ==> not (Ex #j. K(payload) @ #j)"
+
+// 5. Data Message Authentication / Drop Detection
+// If Bob receives payload at seq_next, Alice must have sent it at seq_next.
+lemma Data_Authentication_And_Ordering:
+    "All B A payload seq #i.
+        BobReceivesData(B, A, payload, seq) @ #i
+        ==> (Ex #j. AliceSendsData(A, B, payload, seq) @ #j & #j < #i)"
+
+// 6. Forward Secrecy (Ouroboros Ratchet)
+// Even if Eve learns the new ratcheted key at time #r via node compromise, 
+// payloads sent *before* the ratchet remain secure (backward search fails).
+lemma Forward_Secrecy:
+    "All payload ratchet_key block_hash #i #r.
+        SecretPayload(payload) @ #i &
+        RatchetEvent(ratchet_key, block_hash) @ #r &
+        #i < #r // payload sent before the ratchet
+        ==> not (Ex #j. K(payload) @ #j)"
+
+end

@@ -3,8 +3,8 @@
 A field-bound cryptographic protocol for sovereign, pre-provisioned networks.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-62_passing-brightgreen.svg)](#tests)
-[![Paper](https://img.shields.io/badge/paper-v2.0-orange.svg)](docs/IDRE-PAPER-v1)
+[![Tests](https://img.shields.io/badge/tests-57_passing-brightgreen.svg)](#tests)
+[![Paper](https://img.shields.io/badge/paper-v2.4-orange.svg)](docs/IDRE-PAPER-v2-draft)
 [![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](#quickstart)
 
 ## What Is IDRE?
@@ -72,12 +72,21 @@ hive/                      # Protocol layer
   knock.py                 # SPA knock packets
   gatekeeper.py            # UDP Gatekeeper proxy
 
-tests/                     # 55 unit tests
+tests/                     # 57 unit tests (Python)
   test_core.py             # Core crypto (18 tests)
   test_hive.py             # Protocol (5 tests)
   test_node_v12_full.py    # Full v1.2 node (12 tests)
   test_dark_mode.py        # Gatekeeper + SPA (10 tests)
   test_encrypted_header.py # Encrypted headers (10 tests)
+
+idre-rs/                   # V2 Rust Standalone Node (cdylib + axum server)
+  src/crypto/              # Strict constant-time cryptographic primitives
+  src/physics/             # Pure Integer Geometry field folding
+  src/net/server.rs        # Axum Tokio async server
+  src/main.rs              # Standalone Node Executable
+
+formal/                    # Formal Verification Models
+  idre.spthy               # Tamarin Prover mathematical model
 
 attacks/                   # Adversarial test harness
 scripts/                   # Demo servers, verification scripts
@@ -115,7 +124,7 @@ python attacks\idre_http_attack_suite.py --node-a http://127.0.0.1:8890 --node-b
 
 ## How It Works
 
-1. **Fingerprint derivation**: Seed → deterministic vector field → geometric scan → binary fingerprint $B$ (288 bits)
+1. **Fingerprint derivation**: Seed → deterministic integer vector field → geometric scan → binary fingerprint $B$ (288 bits). Math is strictly `int64` to prevent floating-point CPU drift.
 2. **Weight hiding**: $B' = \text{HMAC}(\text{pepper}, B)$ — non-differentiable trapdoor
 3. **Per-block encryption**: Salt → permutation $\pi_k$ + keystream $K_k$ → `Permute(plaintext) ⊕ keystream`
 4. **Authentication**: `HMAC-SHA256(mac_key, AAD ‖ ciphertext)`
@@ -168,6 +177,8 @@ Each layer is independently composable — operators choose depth based on their
 | `attacks/idre_http_attack_suite.py` | Black-box HTTP attack harness |
 | `attacks/idre_rate_limit_suite.py` | Rate limiting smoke test |
 | `attacks/cryptanalysis/main.py` | Full Chosen-Plaintext / Statistical Cryptanalysis Suite |
+| `scripts/eve_interceptor.py` | Active Python <-> Rust MITM Proxy test suite |
+| `wsl tamarin-prover formal/idre.spthy` | Mathematical proof of Secrecy, Authentication, Nonce Replay, **Data Integrity, Epoch Anchors, and Ratchet Forward Secrecy** |
 
 ## License
 

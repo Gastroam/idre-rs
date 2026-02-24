@@ -1,0 +1,20 @@
+maude tool: 'maude'
+ checking version: WARNING:
+
+ 'maude --version' returned unsupported version '3.2'
+ Please install one of the following versions of Maude: 2.7.1, 3.0, 3.1, 3.2.1, 3.2.2, 3.3, 3.3.1, 3.4, 3.5, 3.5.1
+
+Detailed results from testing 'maude'
+ command: maude --version
+ stdin:   
+ stdout:  3.2
+
+ stderr:  
+ checking installation: OK.
+[Theory IDRE_Protocol] Theory loaded
+[Theory IDRE_Protocol] Theory translated
+[Theory IDRE_Protocol] Derivation checks started
+[Theory IDRE_Protocol] Derivation checks ended
+[Theory IDRE_Protocol] Theory closed
+[Saturating Sources] Step 1 (Max 5)
+[Saturating Sources] Done
