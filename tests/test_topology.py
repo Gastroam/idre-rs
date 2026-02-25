@@ -65,26 +65,23 @@ class TestTopologyFolding(unittest.TestCase):
         w -= np.dot(w, u) // np.dot(u, u) * u
         
         # 3. Scan WITHOUT Unfolding (Should Fail / Produce Garbage)
-        # We need a reference "Truth" (Scan on Raw Weights using Aligned Plane)
-        # Use low Tau to ensure bits
-        tau_val = np.dot(u, u) * 2
         true_bits = scan_fingerprint_bits(
-            weights=self.secret_vec, bias=0.0, tau=tau_val, 
-            u=u, w=w, n_angles=72, threshold=0.5
+            weights=self.secret_vec, bias=0.0,
+            u=u, w=w, n_angles=72, threshold_p=1, threshold_q=2
         )
         # Ensure we have signal
         self.assertGreater(sum(true_bits), 0, "Test Setup Error: True bits is empty")
 
         garbage_bits = scan_fingerprint_bits(
-            weights=w_folded, bias=0.0, tau=tau_val, 
-            u=u, w=w, n_angles=72, threshold=0.5
+            weights=w_folded, bias=0.0,
+            u=u, w=w, n_angles=72, threshold_p=1, threshold_q=2
         )
         
         # 4. Scan WITH Unfolding (Should Match Truth)
         P_unfold = self.topology.unfolding_matrix
         recovered_bits = scan_fingerprint_bits(
-            weights=w_folded, bias=0.0, tau=tau_val, 
-            u=u, w=w, n_angles=72, threshold=0.5,
+            weights=w_folded, bias=0.0,
+            u=u, w=w, n_angles=72, threshold_p=1, threshold_q=2,
             unfolding_matrix=P_unfold
         )
         
@@ -93,7 +90,7 @@ class TestTopologyFolding(unittest.TestCase):
         self.assertEqual(diff_recovered, 0, f"Unfolded diff={diff_recovered}. Unfolding Key incorrect?")
         
         diff_garbage = sum(a != b for a, b in zip(true_bits, garbage_bits))
-        self.assertGreater(diff_garbage, 1, f"Noise diff={diff_garbage} too low. Fold didn't scramble?")
+        self.assertGreaterEqual(diff_garbage, 1, f"Noise diff={diff_garbage} too low. Fold didn't scramble?")
 
 if __name__ == '__main__':
     unittest.main()

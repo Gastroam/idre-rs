@@ -28,7 +28,7 @@ def run_test():
     vocab = make_dummy_vocab()
     
     node_a = FieldBoundNode(pepper="test_pepper", node_id="A", seed=1000, anchor_seeds=(1000,), anchor_weight=10.0,
-        n_angles=10, scan_resolution=10, threshold=0.1, planes=2, tau_frac=0.1,
+        n_angles=10, threshold_p=1, threshold_q=10, planes=2, tau_p=1, tau_q=10,
         print_deliveries=False, print_events=False, freeze_field=True, backend="frozen", # Backend frozen implies no plasticity? 
         # Wait, if backend=frozen, plasticity is ignored in _evolve_lattice.
         # We need backend="lattice" to test true plasticity drift.
@@ -39,7 +39,7 @@ def run_test():
     )
     
     node_b = FieldBoundNode(pepper="test_pepper", node_id="B", seed=1000, anchor_seeds=(1000,), anchor_weight=10.0,
-        n_angles=10, scan_resolution=10, threshold=0.1, planes=2, tau_frac=0.1,
+        n_angles=10, threshold_p=1, threshold_q=10, planes=2, tau_p=1, tau_q=10,
         print_deliveries=False, print_events=False, freeze_field=True, backend="frozen",
         vocab=vocab,
         healing_mode="multiverse"

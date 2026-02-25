@@ -75,7 +75,6 @@ class GradientCracker:
                 u=u_p,
                 w=w_p,
                 n_angles=self.n_angles,
-                scan_resolution=50,
                 threshold=0.5
             )
             out.extend(bits)
@@ -148,7 +147,7 @@ def main():
     dummy_vocab = Vocab(tokens=tokens, token_to_index=t2i, vocab_id=b"DUMMY", lens_by_first_char={})
 
     victim = FieldBoundNode(node_id="VICTIM", seed=args.seed, anchor_seeds=(args.seed,), anchor_weight=80.0,
-        n_angles=72, scan_resolution=50, threshold=0.5, planes=4, tau_frac=0.55,
+        n_angles=72, threshold_p=1, threshold_q=2, planes=4, tau_p=11, tau_q=20,
         print_deliveries=False, print_events=False, freeze_field=True, backend="frozen",
         pepper=args.pepper,
         vocab=dummy_vocab

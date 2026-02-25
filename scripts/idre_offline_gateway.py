@@ -111,7 +111,6 @@ def main() -> int:
         planes=int(args.planes),
         tau_frac=float(args.tau_frac),
         n_angles=int(args.n_angles),
-        scan_resolution=int(args.scan_resolution),
         threshold=float(args.threshold),
         anchor_weight=float(args.anchor_weight),
     )

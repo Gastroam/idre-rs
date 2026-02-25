@@ -50,10 +50,11 @@ def get_node_argparser(description="Hive Node Server") -> argparse.ArgumentParse
     ap.add_argument("--anchor-seeds", type=str, default="7245")
     ap.add_argument("--anchor-weight", type=float, default=80.0)
     ap.add_argument("--n-angles", type=int, default=72)
-    ap.add_argument("--scan-resolution", type=int, default=50)
-    ap.add_argument("--threshold", type=float, default=0.5)
+    ap.add_argument("--threshold-p", type=int, default=1)
+    ap.add_argument("--threshold-q", type=int, default=2)
     ap.add_argument("--planes", type=int, default=4, help="Number of locked planes to concatenate into the fingerprint.")
-    ap.add_argument("--tau-frac", type=float, default=0.55, help="tau = projection_amplitude * tau_frac")
+    ap.add_argument("--tau-p", type=int, default=1, help="tau rational numerator: tau = amp * tau_p / tau_q")
+    ap.add_argument("--tau-q", type=int, default=2, help="tau rational denominator")
     ap.add_argument("--print-deliveries", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--print-events", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--enable-plasticity", action=argparse.BooleanOptionalAction, default=False)
@@ -128,10 +129,11 @@ def configure_node_from_args(args) -> FieldBoundNode:
         anchor_seeds=parse_int_tuple(args.anchor_seeds) or (7245,),
         anchor_weight=args.anchor_weight,
         n_angles=args.n_angles,
-        scan_resolution=args.scan_resolution,
-        threshold=args.threshold,
+        threshold_p=args.threshold_p,
+        threshold_q=args.threshold_q,
         planes=args.planes,
-        tau_frac=args.tau_frac,
+        tau_p=args.tau_p,
+        tau_q=args.tau_q,
         print_deliveries=bool(args.print_deliveries),
         print_events=bool(args.print_events),
         freeze_field=bool(args.freeze_field),

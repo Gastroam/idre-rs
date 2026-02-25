@@ -30,8 +30,8 @@ def generate_envelope(seed: int, plaintext: str) -> bytes:
     """Generate a raw offline envelope using the given seed."""
     bits = compute_fingerprint_bits_frozen_v12(
         seed=seed,
-        embedding_dim=64, planes=4, tau_frac=0.55,
-        n_angles=72, scan_resolution=50, threshold=0.5,
+        embedding_dim=64, planes=4, tau_p=11, tau_q=20,
+        n_angles=72, threshold_p=1, threshold_q=2,
         anchor_weight=80.0
     )
     # Use blank profile ID since test node will use default args
@@ -43,7 +43,7 @@ def generate_envelope(seed: int, plaintext: str) -> bytes:
     # Let's fetch /health to see profile? No, /health is minimal.
     # The `verify_resonant_drift.py` script hardcodes params, so these defaults should match `hive_v12_node_server.py`.
     # Server defaults:
-    # planes=4, n_angles=72, scan_resolution=50, threshold=0.5, anchor_weight=80.0
+    # planes=4, n_angles=72, threshold_p=1, threshold_q=2, anchor_weight=80.0
     # backend=lattice (if resonant), but offline envelope uses frozen physics.
     # Profile ID depends on backend. Gateway uses Frozen. Server check compares against ITS backend.
     
@@ -79,7 +79,6 @@ def generate_envelope(seed: int, plaintext: str) -> bytes:
         "planes": 4,
         "tau_frac": 0.55,
         "n_angles": 72,
-        "scan_resolution": 50,
         "threshold": 0.5,
         "anchor_weight": 80.0,
     }

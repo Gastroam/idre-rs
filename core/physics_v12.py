@@ -5,6 +5,8 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
+from .kdf import kdf, encode_u64, encode_u32, encode_str
+
 
 def _sha256(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
@@ -58,53 +60,77 @@ def seeded_unit_vector(seed_int: int, dims: int, domain: bytes = b"MTI/HIVE/V12/
         v[0] = 1
     return v
 
+def packbits(bits: List[int]) -> bytes:
+    """Pack a list of 0/1 ints into bytes, MSB-first, zero-padded tail.
+
+    Example: [1,0,1,1,0,0,0,1] -> 0xB1
+    Deterministic order — must match Rust implementation exactly.
+    """
+    out = bytearray()
+    for i in range(0, len(bits), 8):
+        byte = 0
+        for j in range(8):
+            if i + j < len(bits) and bits[i + j]:
+                byte |= 1 << (7 - j)
+        out.append(byte)
+    return bytes(out)
+
+
 def scan_fingerprint_bits(
     *,
     weights: np.ndarray,
     bias: float,
-    tau: float,
     u: np.ndarray,
     w: np.ndarray,
     n_angles: int = 72,
-    scan_resolution: int = 50,
-    threshold: float = 0.5,
+    threshold_p: int = 1,
+    threshold_q: int = 2,
+    network_id: bytes = b"IDRE-DEFAULT",
     unfolding_matrix: Optional[np.ndarray] = None,
 ) -> List[int]:
-    """Field fingerprint scan using discrete integer probes on the basis plane."""
+    """Field fingerprint scan using discrete integer probes on the basis plane.
+
+    Parameters removed (Fix 5): tau, scan_resolution (were accepted but never used).
+    Parameters changed (Fix 4): threshold replaced by threshold_p / threshold_q rational.
+    Parameters added (Fix 3): network_id for deployment-bound probe derivation.
+    Fix 6: all dot products cast to Python int to prevent np.int64 overflow.
+    """
     ww = np.asarray(weights, dtype=np.int64).reshape(-1)
     uu = np.asarray(u, dtype=np.int64).reshape(-1)
     ww2 = np.asarray(w, dtype=np.int64).reshape(-1)
+    dims = len(ww)
 
     if unfolding_matrix is not None:
         uu = np.dot(uu, unfolding_matrix)
         ww2 = np.dot(ww2, unfolding_matrix)
 
-    x = int(np.dot(uu, ww))
-    y = int(np.dot(ww2, ww))
+    # Fix 6: cast to Python int (arbitrary precision) to avoid int64 overflow
+    x = int(np.dot(uu.astype(object), ww.astype(object)))
+    y = int(np.dot(ww2.astype(object), ww.astype(object)))
     bias_int = int(bias)
 
     resps = []
     for i in range(n_angles):
-        # Deterministic pseudo-random coefficients for the plane
-        h = hashlib.sha256(f"PROBE/{i}".encode()).digest()
+        # Fix 3: bind probe coefficients to deployment domain
+        h = hashlib.sha256(
+            b"PROBE/" + bytes(network_id) + dims.to_bytes(4, "big") + i.to_bytes(4, "big")
+        ).digest()
         a = (int.from_bytes(h[:4], "big") % 21) - 10
         b = (int.from_bytes(h[4:8], "big") % 21) - 10
         if a == 0 and b == 0:
             a = 1
-            
-        # evaluate integer dot product exactly on the plane
-        # including bias
-        resp = a * x + b * y + bias_int
+
+        # Fix 6: all arithmetic in Python int (safe, no overflow)
+        resp = int(a) * x + int(b) * y + bias_int
         resps.append(resp)
-        
+
     max_resp = max(resps)
     if max_resp <= 0:
         return [0] * n_angles
-        
-    # Relative thresholding avoids floating point entirely
-    # and restores true angular entropy shape
-    threshold_val = int(max_resp * threshold)
-    
+
+    # Fix 4: rational threshold — no floats
+    threshold_val = (max_resp * int(threshold_p)) // int(threshold_q)
+
     bits = [1 if r > threshold_val else 0 for r in resps]
     return bits
 
@@ -119,10 +145,26 @@ def derive_locked_planes(dims: int, n_planes: int) -> List[Tuple[np.ndarray, np.
     return planes
 
 
-def compute_block_salt(bits: List[int], session_id: str, block_index: int) -> bytes:
-    bitstring = "".join(str(int(b) & 1) for b in bits)
-    raw = f"{bitstring}:{session_id}:{int(block_index)}".encode("utf-8")
-    return _sha256(raw)
+def compute_block_salt(
+    b_key: bytes, session_id: str,
+    nonce: int, ephemeral_salt: int,
+    msg_seq: int, block_index: int
+) -> bytes:
+    """Derive per-block salt from B_key with full input binding.
+
+    All values that affect key selection are bound here:
+    b_key, session_id, nonce, ephemeral_salt, msg_seq, block_index.
+    Uses canonical kdf() to prevent ambiguous-concat.
+    """
+    return kdf(
+        b"IDRE/SALT/v1",
+        b_key,
+        session_id.encode("utf-8"),
+        encode_u64(nonce),
+        encode_u64(ephemeral_salt),
+        encode_u64(msg_seq),
+        encode_u32(block_index),
+    )
 
 
 def derive_keystream_and_permutation(salt: bytes, block_len: int) -> Tuple[List[int], List[int]]:

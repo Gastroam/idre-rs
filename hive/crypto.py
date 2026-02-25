@@ -3,6 +3,7 @@ import struct
 import hashlib
 from typing import List, Optional, Tuple
 from core.neural_codec import NeuralCodec
+from core.kdf import kdf, encode_u64, encode_str
 try:
     from core.physics_v12 import (
         compute_block_salt,
@@ -28,28 +29,29 @@ def _sha256(data: bytes) -> bytes:
 def crypt_with_bits(
     *, 
     framed: List[int], 
-    bits: List[int], 
+    b_key: bytes,
     session_id: str, 
     nonce: int, 
-    ephemeral_salt: int, 
+    ephemeral_salt: int,
+    msg_seq: int = 0,
     encrypt: bool
 ) -> List[int]:
     """
     Core IDRE Stream Cipher logic (XOR + Permutation).
-    Uses 'bits' (Field Fingerprint) as the key source.
+
+    Fix 1: Uses b_key (pepper-derived root key) instead of raw bits.
+    Fix 2: msg_seq is bound into per-block salt derivation.
     """
     block_size = 32
-    combined = f"{session_id}:{int(ephemeral_salt)}:{int(nonce)}"
 
     if encrypt:
         pt = list(framed)
-        # PKCS#7-ish padding to block size? logic says: append 0s
         while len(pt) % block_size != 0:
             pt.append(0)
         out: List[int] = []
         for idx in range(len(pt) // block_size):
             chunk = pt[idx * block_size : (idx + 1) * block_size]
-            salt = compute_block_salt(bits, combined, idx)
+            salt = compute_block_salt(b_key, session_id, nonce, ephemeral_salt, msg_seq, idx)
             k_t, pi_t = derive_keystream_and_permutation(salt, block_size)
             out.extend(xor_bytes(permute(chunk, pi_t), k_t))
         return out
@@ -57,35 +59,45 @@ def crypt_with_bits(
     # Decrypt
     ct = list(framed)
     if len(ct) % block_size != 0:
-        # Truncate to block boundary? Original logic did this.
         ct = ct[: (len(ct) // block_size) * block_size]
     out = []
     for idx in range(len(ct) // block_size):
         chunk = ct[idx * block_size : (idx + 1) * block_size]
-        salt = compute_block_salt(bits, combined, idx)
+        salt = compute_block_salt(b_key, session_id, nonce, ephemeral_salt, msg_seq, idx)
         k_t, pi_t = derive_keystream_and_permutation(salt, block_size)
         out.extend(inverse_permute(xor_bytes(chunk, k_t), pi_t))
     return out
 
 def derive_mac_key(
     *, 
-    bits: List[int], 
+    b_key: bytes,
     session_id: str, 
     nonce: int, 
-    ephemeral_salt: int
+    ephemeral_salt: int,
+    msg_seq: int = 0,
 ) -> bytes:
-    """Derive session+packet specific MAC key from Field Fingerprint."""
-    bits_bytes = bytes(int(b) & 1 for b in bits)
-    ctx = f"{session_id}:{int(ephemeral_salt)}:{int(nonce)}".encode("utf-8")
-    return _sha256(b"MACKEY/" + bits_bytes + b":" + ctx)
+    """Derive session+packet specific MAC key from B_key.
+
+    Binds all inputs that affect accept/reject: b_key, session_id,
+    nonce, ephemeral_salt, msg_seq. Uses canonical kdf().
+    """
+    return kdf(
+        b"IDRE/MACKEY/v1",
+        b_key,
+        session_id.encode("utf-8"),
+        encode_u64(nonce),
+        encode_u64(ephemeral_salt),
+        encode_u64(msg_seq),
+    )
 
 def encrypt_stream(
     data: bytes,
     *,
-    bits: List[int],
+    b_key: bytes,
     session_id: str,
     nonce: int,
     ephemeral_salt: int,
+    msg_seq: int = 0,
     pad_bytes: int = 0,
     max_bytes: int = 65535,
     codec: Optional[NeuralCodec] = None,
@@ -106,28 +118,32 @@ def encrypt_stream(
         raise ValueError("plaintext_too_large")
 
     # 2. Frame
-    # Format: [Len (4 bytes)] [Data] [Pad]
     blob = struct.pack(">I", int(len(data))) + data
     
-    # 3. Pad (Random bytes)
+    # 3. Pad (deterministic, derived from b_key + nonce + msg_seq)
     pt = [b for b in blob]
     if pad_bytes > 0:
         current_len = len(pt)
         if current_len < pad_bytes:
             padding_needed = pad_bytes - current_len
-            import secrets
-            padding = [secrets.randbits(8) for _ in range(padding_needed)]
-            pt.extend(padding)
+            pad_seed = kdf(b"IDRE/PAD/v1", b_key, encode_u64(nonce), encode_u64(msg_seq))
+            pad_stream = bytearray()
+            counter = 0
+            while len(pad_stream) < padding_needed:
+                pad_stream.extend(hashlib.sha256(b"PADSTREAM/" + pad_seed + counter.to_bytes(4, "big")).digest())
+                counter += 1
+            pt.extend(list(pad_stream[:padding_needed]))
             
-    return crypt_with_bits(framed=pt, bits=bits, session_id=session_id, nonce=nonce, ephemeral_salt=ephemeral_salt, encrypt=True)
+    return crypt_with_bits(framed=pt, b_key=b_key, session_id=session_id, nonce=nonce, ephemeral_salt=ephemeral_salt, msg_seq=msg_seq, encrypt=True)
 
 def decrypt_stream(
     payload: List[int],
     *,
-    bits: List[int],
+    b_key: bytes,
     session_id: str,
     nonce: int,
     ephemeral_salt: int,
+    msg_seq: int = 0,
     codec: Optional[NeuralCodec] = None,
 ) -> Tuple[Optional[bytes], str, List[bytes]]:
     """
@@ -137,10 +153,8 @@ def decrypt_stream(
     3. Neural Decompress (Optional)
     Returns: (blob, reason, acks)
     """
-    # 1. Decrypt
-    pt = crypt_with_bits(framed=payload, bits=bits, session_id=session_id, nonce=nonce, ephemeral_salt=ephemeral_salt, encrypt=False)
+    pt = crypt_with_bits(framed=payload, b_key=b_key, session_id=session_id, nonce=nonce, ephemeral_salt=ephemeral_salt, msg_seq=msg_seq, encrypt=False)
     
-    # 2. Unframe
     if len(pt) < 4:
         return None, "payload_too_short", []
     
@@ -156,7 +170,6 @@ def decrypt_stream(
     actual_data = data_bytes[4 : 4 + data_len]
     
     acks = []
-    # 3. Decompress
     if codec:
         try:
             actual_data, acks = codec.decode(actual_data)
@@ -168,10 +181,11 @@ def decrypt_stream(
 def seal_stream(
     data: bytes,
     *,
-    bits: List[int],
+    b_key: bytes,
     session_id: str,
     nonce: int,
     ephemeral_salt: int,
+    msg_seq: int = 0,
     pad_bytes: int = 0,
     aad: bytes = b"",
     max_bytes: int = 65535,
@@ -182,28 +196,27 @@ def seal_stream(
     Full Encrypt + Envelope:
     [Ver(1)] [Nonce(8)] [Salt(8)] [EncryptedStream] [MAC(32)]
     """
-    # 1. Encrypt Stream (Compress + Frame + Pad + Encrypt)
     ct_ints = encrypt_stream(
         data,
-        bits=bits,
+        b_key=b_key,
         session_id=session_id,
         nonce=nonce,
         ephemeral_salt=ephemeral_salt,
+        msg_seq=msg_seq,
         pad_bytes=pad_bytes,
         max_bytes=max_bytes,
         codec=codec,
         injected_packets=list(injected_packets or []),
     )
     
-    # 2. Derive MAC Key
     key = derive_mac_key(
-        bits=bits, 
+        b_key=b_key, 
         session_id=session_id, 
         nonce=nonce, 
-        ephemeral_salt=ephemeral_salt
+        ephemeral_salt=ephemeral_salt,
+        msg_seq=msg_seq,
     )
     
-    # 3. Calculate MAC
     if aad:
         hargs = bytearray()
         hargs.extend(aad)
@@ -212,8 +225,6 @@ def seal_stream(
     else:
         mac = context_hmac(key, bytes(ct_ints))
 
-    # 4. Construct Envelope
-    # Envelope: [Ver(1)] + [Nonce(8)] + [Salt(8)] + [CT] + [MAC(32)]
     out = [1] 
     out.extend([b for b in struct.pack(">Q", int(nonce))])
     out.extend([b for b in struct.pack(">Q", int(ephemeral_salt))])
@@ -224,13 +235,14 @@ def seal_stream(
 def open_stream(
     payload: List[int],
     *,
-    bits: List[int],
+    b_key: bytes,
     session_id: str,
-    nonce: int, # Expected nonce (from envelope logic in node) or check against payload?
-    ephemeral_salt: int, # Expected salt
+    nonce: int,
+    ephemeral_salt: int,
+    msg_seq: int = 0,
     aad: bytes = b"",
     codec: Optional[NeuralCodec] = None,
-) -> Tuple[Optional[bytes], str, List[bytes], bytes]: # Returns (pt, reason, acks, tag)
+) -> Tuple[Optional[bytes], str, List[bytes], bytes]:
     """
     Full Decrypt + Envelope Check:
     Verifies MAC, Decrypts, Decompresses.
@@ -239,11 +251,9 @@ def open_stream(
     if len(payload) < 1 + 8 + 8 + 32:
         return None, "payload_too_short", [], b""
         
-    # Check Version
     if payload[0] != 1:
         return None, "bad_version", [], b""
         
-    # MAC Check
     mac_len = 32
     ct_len = len(payload) - 1 - 8 - 8 - mac_len
     if ct_len < 0:
@@ -254,10 +264,11 @@ def open_stream(
     ct_ints = payload[1+8+8 : 1+8+8+ct_len]
     
     key = derive_mac_key(
-        bits=bits, 
+        b_key=b_key, 
         session_id=session_id, 
         nonce=nonce, 
-        ephemeral_salt=ephemeral_salt
+        ephemeral_salt=ephemeral_salt,
+        msg_seq=msg_seq,
     )
     
     if aad:
@@ -271,13 +282,13 @@ def open_stream(
     if not hmac.compare_digest(received_mac, expected_mac):
         return None, "mac_mismatch", [], b""
         
-    # Decrypt Stream
     pt, reason, acks = decrypt_stream(
         ct_ints,
-        bits=bits,
+        b_key=b_key,
         session_id=session_id,
         nonce=nonce,
         ephemeral_salt=ephemeral_salt,
+        msg_seq=msg_seq,
         codec=codec
     )
     
@@ -285,3 +296,4 @@ def open_stream(
 
 def context_hmac(key: bytes, data: bytes) -> bytes:
     return hmac.new(key, data, hashlib.sha256).digest()
+

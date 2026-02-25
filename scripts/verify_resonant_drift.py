@@ -93,8 +93,8 @@ class EveResonant:
 
         self.node = FieldBoundNode(pepper="test_pepper", node_id="EVE_CLONE", seed=seed,
             anchor_seeds=(7245,), anchor_weight=80.0,
-            n_angles=72, scan_resolution=50, threshold=0.5,
-            planes=4, tau_frac=0.55,
+            n_angles=72, threshold_p=1, threshold_q=2,
+            planes=4, tau_p=11, tau_q=20,
             print_deliveries=False, print_events=False,
             # CRITICAL: Same dynamic backend
             freeze_field=False, backend="lattice", plasticity=True,

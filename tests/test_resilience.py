@@ -24,13 +24,13 @@ class TestResilience(unittest.TestCase):
         vocab = _create_dummy_vocab()
         
         self.node_a = FieldBoundNode(node_id="A (Sender)", seed=111, anchor_seeds=(111,), anchor_weight=80.0,
-            n_angles=72, scan_resolution=50, threshold=0.5, planes=4, tau_frac=0.55,
+            n_angles=72, threshold_p=1, threshold_q=2, planes=4, tau_p=11, tau_q=20,
             print_deliveries=True, print_events=True, freeze_field=True, backend="frozen",
             pepper=cluster_pepper,
             vocab=vocab
         )
         self.node_b = FieldBoundNode(node_id="B (Receiver)", seed=222, anchor_seeds=(222,), anchor_weight=80.0,
-            n_angles=72, scan_resolution=50, threshold=0.5, planes=4, tau_frac=0.55,
+            n_angles=72, threshold_p=1, threshold_q=2, planes=4, tau_p=11, tau_q=20,
             print_deliveries=True, print_events=True, freeze_field=True, backend="frozen",
             pepper=cluster_pepper,
             vocab=vocab
@@ -76,7 +76,8 @@ class TestResilience(unittest.TestCase):
                 "type": "DATA",
                 "field_profile_id": str(getattr(self.node_b, "field_profile_id", "")),
                 "session_id": "SESS_RESILIENCE",
-                "nonce": seq_num * 100, # Just using seq as nonce base
+                "nonce": seq_num * 100,
+                "msg_seq": seq_num,
                 "created_at_ms": int(time.time() * 1000),
                 "expires_at_ms": int((time.time() + 600) * 1000),
                 "src_node_id": "A (Sender)",
@@ -93,14 +94,14 @@ class TestResilience(unittest.TestCase):
                 session_id="SESS_RESILIENCE", 
                 nonce=seq_num * 100, 
                 ephemeral_salt=999, 
+                msg_seq=seq_num,
                 ratchet_key=123456789,
                 aad=aad
             )
             
-            # Update Anchor (Chain Hash Simulation) if we expect this to succeed/be processed
-            if expect_success:
-                 import hashlib
-                 self.current_anchor = hashlib.sha256(self.current_anchor + struct.pack(">Q", seq_num)).digest()
+            # Update Anchor (Chain Hash) - read from actual node state after delivery
+            # Fix 7: Chain hash now includes transcript data (ct_hash, tag, header_hash)
+            # so we can't compute it manually. Read from the receiver after message delivery.
             
             # 3. Receive
             msg = header.copy()
@@ -111,6 +112,10 @@ class TestResilience(unittest.TestCase):
             
             if expect_success:
                 self.assertEqual(status, "delivered", f"Seq {seq_num} failed! Reason: {res.get('reason')}")
+                # Sync the anchor from the receiver's actual session state
+                self.current_anchor = self.node_b.timelines["A (Sender)"][0].chain_hash
+                # Also update sender's session chain_hash to match
+                self.node_a.timelines["B (Receiver)"][0].chain_hash = self.current_anchor
             else:
                 self.assertNotEqual(status, "delivered", f"Seq {seq_num} should have failed!")
 

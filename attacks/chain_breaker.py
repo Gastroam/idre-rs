@@ -45,12 +45,12 @@ def setup_nodes():
     dummy_vocab = Vocab(tokens=tokens, token_to_index=t2i, vocab_id=b"DUMMY", lens_by_first_char={})
 
     a = FieldBoundNode(pepper="test_pepper", node_id="A", seed=SHARED_SEED, anchor_seeds=(SHARED_SEED,), anchor_weight=10.0,
-        n_angles=72, scan_resolution=50, threshold=0.5, planes=4, tau_frac=0.55,
+        n_angles=72, threshold_p=1, threshold_q=2, planes=4, tau_p=11, tau_q=20,
         print_deliveries=True, print_events=True, freeze_field=True, backend="frozen",
         vocab=dummy_vocab
     )
     b = FieldBoundNode(pepper="test_pepper", node_id="B", seed=SHARED_SEED, anchor_seeds=(SHARED_SEED,), anchor_weight=10.0,
-        n_angles=72, scan_resolution=50, threshold=0.5, planes=4, tau_frac=0.55,
+        n_angles=72, threshold_p=1, threshold_q=2, planes=4, tau_p=11, tau_q=20,
         print_deliveries=True, print_events=True, freeze_field=True, backend="frozen",
         vocab=dummy_vocab
     )

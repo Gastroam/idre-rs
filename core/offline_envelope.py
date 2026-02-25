@@ -33,14 +33,19 @@ def _sha256(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
 
 
-def _mac_key(bits: List[int], *, session_id: str, nonce: int, ephemeral_salt: int) -> bytes:
-    bits_bytes = bytes(int(b) & 1 for b in bits)
-    ctx = f"{session_id}:{int(ephemeral_salt)}:{int(nonce)}".encode("utf-8")
-    return _sha256(b"MACKEY/" + bits_bytes + b":" + ctx)
+def _mac_key(b_key: bytes, *, session_id: str, nonce: int, ephemeral_salt: int, msg_seq: int = 0) -> bytes:
+    from core.kdf import kdf, encode_u64
+    return kdf(
+        b"IDRE/MACKEY/v1",
+        b_key,
+        session_id.encode("utf-8"),
+        encode_u64(nonce),
+        encode_u64(ephemeral_salt),
+        encode_u64(msg_seq),
+    )
 
 
-def _crypt(bits: List[int], *, framed: List[int], session_id: str, nonce: int, ephemeral_salt: int, encrypt: bool) -> List[int]:
-    combined = f"{session_id}:{int(ephemeral_salt)}:{int(nonce)}"
+def _crypt(b_key: bytes, *, framed: List[int], session_id: str, nonce: int, ephemeral_salt: int, msg_seq: int = 0, encrypt: bool) -> List[int]:
     if encrypt:
         pt = list(framed)
         while len(pt) % BLOCK_SIZE != 0:
@@ -48,7 +53,7 @@ def _crypt(bits: List[int], *, framed: List[int], session_id: str, nonce: int, e
         out: List[int] = []
         for idx in range(len(pt) // BLOCK_SIZE):
             chunk = pt[idx * BLOCK_SIZE : (idx + 1) * BLOCK_SIZE]
-            salt = compute_block_salt(bits, combined, idx)
+            salt = compute_block_salt(b_key, session_id, nonce, ephemeral_salt, msg_seq, idx)
             k_t, pi_t = derive_keystream_and_permutation(salt, BLOCK_SIZE)
             out.extend(xor_bytes(permute(chunk, pi_t), k_t))
         return out
@@ -59,14 +64,14 @@ def _crypt(bits: List[int], *, framed: List[int], session_id: str, nonce: int, e
     out = []
     for idx in range(len(ct) // BLOCK_SIZE):
         chunk = ct[idx * BLOCK_SIZE : (idx + 1) * BLOCK_SIZE]
-        salt = compute_block_salt(bits, combined, idx)
+        salt = compute_block_salt(b_key, session_id, nonce, ephemeral_salt, msg_seq, idx)
         k_t, pi_t = derive_keystream_and_permutation(salt, BLOCK_SIZE)
         out.extend(inverse_permute(xor_bytes(chunk, k_t), pi_t))
     return out
 
 
 def _encrypt_bytes(
-    bits: List[int],
+    b_key: bytes,
     *,
     plaintext: bytes,
     session_id: str,
@@ -75,24 +80,20 @@ def _encrypt_bytes(
     aad: bytes,
     pad_bytes: int = 0,
 ) -> bytes:
-    # Prefix length to avoid ambiguity with zero padding.
     blob = struct.pack(">I", int(len(plaintext))) + bytes(plaintext)
     pt = [b for b in blob]
-    ct = _crypt(bits, framed=pt, session_id=session_id, nonce=nonce, ephemeral_salt=ephemeral_salt, encrypt=True)
+    ct = _crypt(b_key, framed=pt, session_id=session_id, nonce=nonce, ephemeral_salt=ephemeral_salt, encrypt=True)
     ct_b = bytes(int(x) & 0xFF for x in ct)
-    key = _mac_key(bits, session_id=session_id, nonce=nonce, ephemeral_salt=ephemeral_salt)
+    key = _mac_key(b_key, session_id=session_id, nonce=nonce, ephemeral_salt=ephemeral_salt)
     tag = hmac.new(key, (aad or b"") + ct_b, hashlib.sha256).digest()
     if len(tag) != MAC_LEN:
         raise ValueError("bad_tag_len")
 
-    # Byte framing (offline uses bytes transport, not list-of-int framing):
-    #   [u32 ct_len][ct_bytes...][tag(32)][noise/pad...]
     framed_b = bytearray()
     framed_b += struct.pack(">I", int(len(ct_b)))
     framed_b += ct_b
     framed_b += tag
 
-    # Optional noise pad (deterministic from ct) to keep output stable without sharing randomness.
     if pad_bytes and pad_bytes > 0:
         seed = _sha256(ct_b)
         pad = bytearray()
@@ -105,7 +106,7 @@ def _encrypt_bytes(
 
 
 def _decrypt_bytes(
-    bits: List[int],
+    b_key: bytes,
     *,
     payload_bytes: bytes,
     session_id: str,
@@ -129,12 +130,12 @@ def _decrypt_bytes(
     tag = bb[off : off + MAC_LEN]
     if len(ct_b) != int(n) or len(tag) != MAC_LEN:
         return None
-    key = _mac_key(bits, session_id=session_id, nonce=nonce, ephemeral_salt=ephemeral_salt)
+    key = _mac_key(b_key, session_id=session_id, nonce=nonce, ephemeral_salt=ephemeral_salt)
     exp = hmac.new(key, (aad or b"") + ct_b, hashlib.sha256).digest()
     if not hmac.compare_digest(exp, tag):
         return None
     ct = [b for b in ct_b]
-    pt = _crypt(bits, framed=ct, session_id=session_id, nonce=nonce, ephemeral_salt=ephemeral_salt, encrypt=False)
+    pt = _crypt(b_key, framed=ct, session_id=session_id, nonce=nonce, ephemeral_salt=ephemeral_salt, encrypt=False)
     blob = bytes(int(x) & 0xFF for x in pt)
     if len(blob) < 4:
         return None
@@ -199,7 +200,7 @@ class OfflineHeader:
 
 def seal(
     *,
-    bits: List[int],
+    b_key: bytes,
     plaintext: bytes,
     field_profile_id: str,
     expires_in_ms: int,
@@ -214,10 +215,7 @@ def seal(
     pad_bytes: int = 0,
 ) -> bytes:
     """
-    Encrypt and MAC a plaintext message using the provided fingerprint bits.
-
-    Constructs an OfflineHeader, serializes it, encrypts the payload, and encapsulates
-    them into a binary MAGIC envelope.
+    Encrypt and MAC a plaintext message using the provided B_key.
     """
     c_ms = int(_now_ms() if created_at_ms is None else created_at_ms)
     x_ms = int(c_ms + int(expires_in_ms))
@@ -242,7 +240,7 @@ def seal(
     hdr_dict = hdr.to_dict()
     aad = canonical_json(hdr_dict)
     payload_bytes = _encrypt_bytes(
-        bits,
+        b_key,
         plaintext=bytes(plaintext),
         session_id=hdr.session_id,
         nonce=hdr.nonce,
@@ -262,7 +260,7 @@ def seal(
 
 def open_envelope(
     *,
-    bits: List[int],
+    b_key: bytes,
     blob: bytes,
     expected_field_profile_id: str,
     enforce_time: bool = True,
@@ -314,7 +312,7 @@ def open_envelope(
 
     aad = canonical_json(hdr.to_dict())
     pt = _decrypt_bytes(
-        bits,
+        b_key,
         payload_bytes=payload_bytes,
         session_id=hdr.session_id,
         nonce=hdr.nonce,

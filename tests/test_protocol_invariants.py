@@ -18,12 +18,12 @@ class TestProtocolInvariants(unittest.TestCase):
         vocab = _create_dummy_vocab()
         
         self.node_a = FieldBoundNode(pepper="test_pepper", node_id="A", seed=self.seed, anchor_seeds=(self.seed,), anchor_weight=1.0, 
-            n_angles=16, scan_resolution=16, threshold=0.1, planes=1, tau_frac=0.5,
+            n_angles=16, threshold_p=1, threshold_q=10, planes=1, tau_p=1, tau_q=2,
             print_deliveries=False, print_events=False, freeze_field=True, backend="frozen",
             vocab=vocab
         )
         self.node_b = FieldBoundNode(pepper="test_pepper", node_id="B", seed=self.seed, anchor_seeds=(self.seed,), anchor_weight=1.0,
-            n_angles=16, scan_resolution=16, threshold=0.1, planes=1, tau_frac=0.5,
+            n_angles=16, threshold_p=1, threshold_q=10, planes=1, tau_p=1, tau_q=2,
             print_deliveries=False, print_events=False, freeze_field=True, backend="frozen",
             vocab=vocab
         )

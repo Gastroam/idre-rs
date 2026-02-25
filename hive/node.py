@@ -39,12 +39,14 @@ from .utils import (
 try:
     from core.physics_v12 import (
         derive_locked_planes,
+        packbits,
         scan_fingerprint_bits,
         seeded_unit_vector,
     )
 except Exception:
     from core.physics_v12 import (
         derive_locked_planes,
+        packbits,
         scan_fingerprint_bits,
         seeded_unit_vector,
     )
@@ -93,10 +95,11 @@ class FieldBoundNode:
         anchor_seeds: Tuple[int, ...],
         anchor_weight: float,
         n_angles: int,
-        scan_resolution: int,
-        threshold: float,
+        threshold_p: int = 1,
+        threshold_q: int = 2,
         planes: int,
-        tau_frac: float,
+        tau_p: int = 1,
+        tau_q: int = 2,
         print_deliveries: bool,
         print_events: bool,
         freeze_field: bool,
@@ -110,6 +113,7 @@ class FieldBoundNode:
         pepper: str = "",
         topology_seed: Optional[int] = None,
         healing_mode: str = "none",
+        network_id: bytes = b"IDRE-DEFAULT",
     ):
         """Initializes a new FieldBoundNode with specific physical and cryptographic parameters."""
         self.node_id = str(node_id)
@@ -128,10 +132,12 @@ class FieldBoundNode:
         self.anchor_seeds = tuple(int(x) for x in anchor_seeds)
         self.anchor_weight = float(anchor_weight)
         self.n_angles = int(n_angles)
-        self.scan_resolution = int(scan_resolution)
-        self.threshold = float(threshold)
+        self.threshold_p = int(threshold_p)
+        self.threshold_q = int(threshold_q)
         self.planes = int(planes)
-        self.tau_frac = float(tau_frac)
+        self.tau_p = int(tau_p)
+        self.tau_q = int(tau_q)
+        self.network_id = bytes(network_id)
         self.print_deliveries = bool(print_deliveries)
         self.print_events = bool(print_events)
         self.freeze_field = bool(freeze_field)
@@ -165,16 +171,18 @@ class FieldBoundNode:
 
         # Public compatibility profile
         self.field_profile: Dict[str, Any] = {
-            "proto": "HIVE-P2P/1.2",
+            "proto": "HIVE-P2P/1.3",
             "backend": str(self.backend),
             "freeze_field": bool(self.freeze_field),
             "embedding_dim": int(self.embedding_dim),
             "planes": int(self.planes),
-            "tau_frac": float(self.tau_frac),
+            "tau_p": int(self.tau_p),
+            "tau_q": int(self.tau_q),
             "n_angles": int(self.n_angles),
-            "scan_resolution": int(self.scan_resolution),
-            "threshold": float(self.threshold),
+            "threshold_p": int(self.threshold_p),
+            "threshold_q": int(self.threshold_q),
             "anchor_weight": float(self.anchor_weight),
+            "network_id": self.network_id.hex(),
         }
         self.field_profile_id: str = compute_field_profile_id(self.field_profile)
 
@@ -192,6 +200,7 @@ class FieldBoundNode:
         self.max_pending_challenges = int(DEFAULT_MAX_PENDING_CHALLENGES)
         self._allowed_seeds = set([int(self.seed), *map(int, self.anchor_seeds)])
         self._cached_bits: Optional[List[int]] = None
+        self._b_key: Optional[bytes] = None  # Fix 1: pepper-derived root key
         self._frozen: Optional[FrozenSubstrate] = None
 
         self.challenge_ttl_ms = int(DEFAULT_CHALLENGE_TTL_MS)
@@ -227,7 +236,7 @@ class FieldBoundNode:
                 self._ensure_anchor(s)
                 self._ensure_neuron(s)
             # Keep cache canonical: context-free fingerprint_bits() applies pepper policy.
-            self._cached_bits = self.fingerprint_bits(int(self.seed), mutate=False)
+            self._cached_bits, self._b_key = self.fingerprint_bits(int(self.seed), mutate=False)
 
     def _ensure_neuron(self, seed: int):
         if self.backend == "frozen":
@@ -257,14 +266,7 @@ class FieldBoundNode:
         n.weights = base * float(self.anchor_weight)
         n.bias = 0.0
 
-    def _tau_for_weights(self, weights: np.ndarray, *, plane_idx: int) -> float:
-        ww = np.asarray(weights, dtype=np.float64).reshape(-1)
-        u, w = self._plane_list[int(plane_idx)]
-        a = float(np.dot(u, ww))
-        b = float(np.dot(w, ww))
-        amp = float(np.hypot(a, b))
-        tau = amp * float(self.tau_frac)
-        return float(max(tau, 1e-9))
+    # _tau_for_weights removed (Fix 5): was unused float path using np.hypot
 
     def _evolve_lattice(self, seed: int):
         """Execute plasticity update (stimulate & learn) for a seed."""
@@ -326,68 +328,61 @@ class FieldBoundNode:
         unfolding_mtx = self.topology.unfolding_matrix
         
         for i, (u, w) in enumerate(self._plane_list):
-            # Calculate Tau using unscrambled amplitude.
-            
-            u_prime = np.dot(u, unfolding_mtx)
-            w_prime = np.dot(w, unfolding_mtx)
-            
-            a = np.dot(u_prime, weights)
-            b = np.dot(w_prime, weights)
-            amp = abs(int(a)) + abs(int(b))
-            tau = max(int(amp * self.tau_frac), 1)
-            
             out.extend(
                 scan_fingerprint_bits(
                     weights=weights,
                     bias=bias,
-                    tau=float(tau),
                     u=u,
                     w=w,
                     n_angles=self.n_angles,
-                    scan_resolution=self.scan_resolution,
-                    threshold=self.threshold,
+                    threshold_p=self.threshold_p,
+                    threshold_q=self.threshold_q,
+                    network_id=self.network_id,
                     unfolding_matrix=unfolding_mtx
                 )
             )
         return out
 
-    def fingerprint_bits(self, seed: Optional[int] = None, mutate: bool = True, context_data: bytes = b"") -> List[int]:
-        s = int(self.seed if seed is None else seed)
-        # If context_data is provided, cache should be invalidated or ignored
-        # because the generic cached bits are context-agnostic.
+    def fingerprint_bits(self, seed: Optional[int] = None, mutate: bool = True, context_data: bytes = b"") -> tuple:
+        """Returns (bits, b_key) tuple.
         
-        if self.freeze_field and self._cached_bits is not None and s == int(self.seed) and not context_data:
-            # Cached bits are ALREADY flavored if we computed them correctly (without context).
-            return list(self._cached_bits)
+        Fix 1: B_key = HMAC-SHA256(pepper, packbits(bits)) is now the root
+        key for all downstream crypto. Raw bits are never used for keys.
+        """
+        s = int(self.seed if seed is None else seed)
+        
+        if self.freeze_field and self._cached_bits is not None and self._b_key is not None and s == int(self.seed) and not context_data:
+            return list(self._cached_bits), bytes(self._b_key)
         
         bits = self._compute_fingerprint_bits(s, mutate=mutate)
         
         # Apply Pepper (Defense in Depth)
         if self.pepper:
-             # Bits -> Bytes
-             bits_bytes = bytes(int(b) & 1 for b in bits)
+             bits_bytes = packbits(bits)
              
-             # Domain Separation
-             # "IDRE-PEPPER-v1" || context_data || bits
              domain = b"IDRE-PEPPER-v1"
              msg = domain + context_data + bits_bytes
              
-             # Expand back to list of ints (0/1)
              n_bits = len(bits)
              derived_bits = []
              counter = 0
              
              while len(derived_bits) < n_bits:
                   h_chunk = hmac.new(self.pepper.encode("utf-8"), msg + counter.to_bytes(4, "big"), hashlib.sha256).digest()
-                  for b in h_chunk:
+                  for b_val in h_chunk:
                        for i in range(8):
-                            derived_bits.append((b >> i) & 1)
+                            derived_bits.append((b_val >> i) & 1)
                   counter += 1
              bits = derived_bits[:n_bits]
         
+        # Fix 1: Derive B_key from pepper + packed bits
+        packed = packbits(bits)
+        b_key = hmac.new(self.pepper.encode("utf-8"), packed, hashlib.sha256).digest()
+        
         if self.freeze_field and s == int(self.seed) and not context_data:
             self._cached_bits = list(bits)
-        return bits
+            self._b_key = bytes(b_key)
+        return bits, b_key
 
     def issue_challenge(self, peer_id: str) -> PendingChallenge:
         return self._challenges.issue(
@@ -408,6 +403,7 @@ class FieldBoundNode:
         session_id: str,
         nonce: int,
         ephemeral_salt: int,
+        msg_seq: int = 0,
         pad_bytes: int = 0,
         aad: bytes = b"",
         codec: Optional[NeuralCodec] = None,
@@ -415,7 +411,6 @@ class FieldBoundNode:
         ratchet_key: Optional[int] = None,
     ) -> Tuple[List[int], bytes]:
         if self.config and getattr(self, "content_codec", "utf8") == "vocab" and self.vocab:
-            # User optimization: Use Tokenizer (Vocab) instead of raw UTF-8
             blob = vocab_encode_text(
                 message, 
                 self.vocab, 
@@ -429,6 +424,7 @@ class FieldBoundNode:
             session_id=session_id,
             nonce=int(nonce),
             ephemeral_salt=int(ephemeral_salt),
+            msg_seq=msg_seq,
             pad_bytes=int(pad_bytes),
             aad=aad,
             codec=codec,
@@ -443,6 +439,7 @@ class FieldBoundNode:
         session_id: str,
         nonce: int,
         ephemeral_salt: int,
+        msg_seq: int = 0,
         pad_bytes: int = 0,
         aad: bytes = b"",
         codec: Optional[NeuralCodec] = None,
@@ -451,24 +448,25 @@ class FieldBoundNode:
     ) -> Tuple[List[int], bytes]:
         from .crypto import encrypt_stream as _encrypt_stream
         
-        # Retrieve state (bits)
+        # Retrieve state (bits + b_key)
         # Ouroboros: Use provided Ratchet Key (KDF), else Root Seed (Field)
         if ratchet_key is not None:
-            if self._cached_bits is None:
-                # Canonical cache must include pepper when configured.
-                self._cached_bits = self.fingerprint_bits(self.seed, mutate=False)
+            if self._cached_bits is None or self._b_key is None:
+                self._cached_bits, self._b_key = self.fingerprint_bits(self.seed, mutate=False)
             bits = derive_ratchet_bits(int(ratchet_key), len(self._cached_bits))
-            # No field evolution for ratchet keys (they are purely mathematical)
+            # For ratchet keys, derive a separate b_key from the ratchet bits
+            b_key = hmac.new(self.pepper.encode("utf-8"), packbits(bits), hashlib.sha256).digest()
         else:
-            bits = self.fingerprint_bits(self.seed, mutate=False, context_data=session_id.encode())
+            bits, b_key = self.fingerprint_bits(self.seed, mutate=False, context_data=session_id.encode())
         
         # Encrypt
         ct_ints = _encrypt_stream(
             plaintext,
-            bits=bits,
+            b_key=b_key,
             session_id=session_id,
             nonce=nonce,
             ephemeral_salt=ephemeral_salt,
+            msg_seq=msg_seq,
             pad_bytes=512,  # IDRE V2: Enforce constant-size cell framing
             max_bytes=int(self.max_plaintext_bytes),
             codec=codec,
@@ -477,31 +475,28 @@ class FieldBoundNode:
         
         # Calculate MAC Key
         key = derive_mac_key(
-            bits=bits,
+            b_key=b_key,
             session_id=session_id,
             nonce=nonce,
-            ephemeral_salt=ephemeral_salt
+            ephemeral_salt=ephemeral_salt,
+            msg_seq=msg_seq,
         )
         # State Evolution
-        # Always evolve to maintain Substrate Plasticity (Anti-Replay)
         self._evolve_lattice(self.seed)
         
         # Tag
         tag = hmac.new(key, (aad or b"") + bytes(int(x) & 0xFF for x in ct_ints), hashlib.sha256).digest()
         
-        # ---------------------------------------------------------
         # IDRE V2 Traffic Analysis Mitigation: Strict Constant-Size Cells
         MAC_LEN = 32
-        # Wire Format: len(n_bytes) + len(ct_ints) + MAC_LEN = 4 + len(ct_ints) + 32
         base_len = 4 + len(ct_ints) + MAC_LEN
         
-        target_cell_size = self.max_payload_ints  # e.g., 512
+        target_cell_size = self.max_payload_ints
         if base_len > target_cell_size:
              raise ValueError("Payload exceeds strict constant-size cell limit.")
              
         total_pad = target_cell_size - base_len
 
-        # Frame
         return frame_payload(ct_ints, tag, pad_bytes=total_pad), tag
 
     def decrypt_message(
@@ -511,16 +506,17 @@ class FieldBoundNode:
         session_id: str,
         nonce: int,
         ephemeral_salt: int,
+        msg_seq: int = 0,
         aad: bytes = b"",
         codec: Optional[NeuralCodec] = None,
         ratchet_key: Optional[int] = None,
     ) -> Tuple[bool, str, List[bytes], bytes]:
-        # wrapper for decrypt_bytes
         blob, reason, acks, tag = self.decrypt_bytes(
             payload, 
             session_id=session_id, 
             nonce=nonce, 
             ephemeral_salt=ephemeral_salt, 
+            msg_seq=msg_seq,
             aad=aad,
             codec=codec,
             ratchet_key=ratchet_key,
@@ -542,6 +538,7 @@ class FieldBoundNode:
         session_id: str,
         nonce: int,
         ephemeral_salt: int,
+        msg_seq: int = 0,
         aad: bytes = b"",
         codec: Optional[NeuralCodec] = None,
         ratchet_key: Optional[int] = None,
@@ -552,7 +549,6 @@ class FieldBoundNode:
         if len(payload) < 1 + MAC_LEN:
              return None, "payload_too_short", [], b""
         
-        # Extract fields
         try:
             ct, tag_from_frame = unframe_payload(payload, max_ct_len=self.max_ct_len)
         except Exception:
@@ -561,22 +557,22 @@ class FieldBoundNode:
         if not ct or len(tag_from_frame) != MAC_LEN:
              return None, "framing_error_empty", [], b""
 
-        # Retrieve state (bits)
-        # Ouroboros: Use Ratchet Key if available
+        # Retrieve state (bits + b_key)
         if ratchet_key is not None:
-            if self._cached_bits is None:
-                # Canonical cache must include pepper when configured.
-                self._cached_bits = self.fingerprint_bits(self.seed, mutate=False)
+            if self._cached_bits is None or self._b_key is None:
+                self._cached_bits, self._b_key = self.fingerprint_bits(self.seed, mutate=False)
             bits = derive_ratchet_bits(int(ratchet_key), len(self._cached_bits))
+            b_key = hmac.new(self.pepper.encode("utf-8"), packbits(bits), hashlib.sha256).digest()
         else:
-            bits = self.fingerprint_bits(self.seed, mutate=False, context_data=session_id.encode())
+            bits, b_key = self.fingerprint_bits(self.seed, mutate=False, context_data=session_id.encode())
         
         # Verify MAC
         key = derive_mac_key(
-            bits=bits, 
+            b_key=b_key, 
             session_id=session_id, 
             nonce=nonce, 
-            ephemeral_salt=ephemeral_salt
+            ephemeral_salt=ephemeral_salt,
+            msg_seq=msg_seq,
         )
         
         exp = hmac.new(key, (aad or b"") + bytes(int(x) & 0xFF for x in ct), hashlib.sha256).digest()
@@ -585,19 +581,23 @@ class FieldBoundNode:
              # DO NOT EVOLVE ON MAC FAILURE
              return None, "mac_mismatch", [], tag_from_frame
              
-        # MAC Verified: Now Commit Evolved State
-        # Always evolve to maintain Substrate Plasticity
-        self._evolve_lattice(self.seed)
-        
-        # Decrypt Stream
+        # MAC Verified → Decrypt first, evolve only on success
         pt, reason, acks = _decrypt_stream(
             ct,
-            bits=bits,
+            b_key=b_key,
             session_id=session_id,
             nonce=nonce,
             ephemeral_salt=ephemeral_salt,
+            msg_seq=msg_seq,
             codec=codec
         )
+        
+        if pt is None:
+            # MAC passed but decrypt/framing/codec failed — do NOT evolve
+            return None, reason, [], tag_from_frame
+        
+        # Full pipeline succeeded: now commit lattice evolution
+        self._evolve_lattice(self.seed)
         return pt, "ok", acks, tag_from_frame
 
     def create_verify_req(self, session_id: str, ephemeral_salt: int, challenge: str) -> Dict[str, Any]:
@@ -829,11 +829,15 @@ class FieldBoundNode:
         else:
             expires_at_ms = int(created_at_ms) + int(self.default_ttl_ms)
 
+        sess.out_seq += 1
+        msg_seq = sess.out_seq
+
         header = {
             "type": "DATA",
             "field_profile_id": str(getattr(self, "field_profile_id", "")),
             "session_id": sess.session_id,
             "nonce": int(nonce),
+            "msg_seq": int(msg_seq),
             "created_at_ms": int(created_at_ms),
             "expires_at_ms": int(expires_at_ms),
             "src_node_id": self.node_id,
@@ -842,9 +846,8 @@ class FieldBoundNode:
             "max_hops": 8,
         }
         aad = canonical_json(header)
-        sess.out_seq += 1
         # Epoch Anchor: Bind to rolling chain hash AND Sequence Number
-        aad_with_anchor = aad_with_epoch_anchor(aad, chain_hash=sess.chain_hash, seq=sess.out_seq)
+        aad_with_anchor = aad_with_epoch_anchor(aad, chain_hash=sess.chain_hash, seq=msg_seq)
 
         # Piggyback ACKs (Neural Codec)
         acks = []
@@ -859,6 +862,7 @@ class FieldBoundNode:
                     session_id=sess.session_id,
                     nonce=int(nonce),
                     ephemeral_salt=int(sess.ephemeral_salt),
+                    msg_seq=sess.out_seq,
                     pad_bytes=int(pad_bytes),
                     aad=aad_with_anchor,
                     codec=sess.codec,
@@ -873,6 +877,7 @@ class FieldBoundNode:
                     session_id=sess.session_id,
                     nonce=int(nonce),
                     ephemeral_salt=int(sess.ephemeral_salt),
+                    msg_seq=sess.out_seq,
                     pad_bytes=int(pad_bytes),
                     aad=aad_with_anchor,
                     codec=sess.codec,
@@ -880,13 +885,16 @@ class FieldBoundNode:
                     ratchet_key=sess.ratchet_key,
                 )
             
-            # Epoch Anchor: Update rolling chain hash (with rollback support)
-            # Epoch Anchor: Update rolling chain hash (with rollback support)
+            # Fix 7: Transcript commitment — bind ct, tag, and header into chain hash
+            ct_hash = hashlib.sha256(bytes(int(x) & 0xFF for x in payload)).digest()
+            header_hash = hashlib.sha256(aad).digest()
             sess.prev_chain_hash = sess.chain_hash
-            sess.chain_hash = update_chain_hash(sess.chain_hash, sess.out_seq)
+            sess.chain_hash = update_chain_hash(
+                sess.chain_hash, sess.out_seq,
+                ct_hash=ct_hash, tag=tag, header_hash=header_hash
+            )
 
         except Exception as e:
-            # Revert sequence on failure to ensure next try matches
             sess.out_seq -= 1
             if self.print_events:
                  logger.info(f"[{self.node_id}] SEND blocked dst={dst} ({repr(e)})")
@@ -900,16 +908,16 @@ class FieldBoundNode:
         # Encrypted header mode: wrap the plaintext header in an opaque blob
         if encrypt_headers:
             from .protocol import encrypt_header, derive_route_tag
-            bits = self.fingerprint_bits(self.seed, mutate=False)
+            _, b_key = self.fingerprint_bits(self.seed, mutate=False)
             epoch = int(time.time()) // 60
-            enc_hdr = encrypt_header(header, bits, sess.session_id, int(nonce))
-            route_tag = derive_route_tag(bits, epoch)
+            enc_hdr = encrypt_header(header, b_key, sess.session_id, int(nonce))
+            route_tag = derive_route_tag(b_key, epoch)
             return {
                 "route_tag": route_tag.hex(),
                 "encrypted_header": enc_hdr.hex(),
                 "payload": payload,
-                "session_id": sess.session_id,  # needed for header decryption
-                "nonce": int(nonce),             # needed for header decryption
+                "session_id": sess.session_id,
+                "nonce": int(nonce),
             }
 
         return header
@@ -928,13 +936,12 @@ class FieldBoundNode:
         if "encrypted_header" in msg and "route_tag" in msg:
             from .protocol import decrypt_header, derive_route_tag
             epoch = int(time.time()) // 60
-            bits = self.fingerprint_bits(self.seed, mutate=False)
+            _, b_key = self.fingerprint_bits(self.seed, mutate=False)
             
-            # Validate Route Tag (+/- 1 epoch window)
             tag_hex = str(msg["route_tag"])
             tag_valid = False
             for dx in (0, -1, 1):
-                if derive_route_tag(bits, epoch + dx).hex() == tag_hex:
+                if derive_route_tag(b_key, epoch + dx).hex() == tag_hex:
                     tag_valid = True
                     break
             
@@ -943,11 +950,11 @@ class FieldBoundNode:
                     logger.info(f"[{self.node_id}] RECV reject from={prev} reason=invalid_route_tag")
                 return {"status": "reject", "reason": "invalid_route_tag"}
 
-            outer_payload = msg.get("payload")  # save before overwriting
+            outer_payload = msg.get("payload")
             enc_bytes = bytes.fromhex(str(msg["encrypted_header"]))
             sid_hint = str(msg.get("session_id", ""))
             nonce_hint = int(msg.get("nonce", 0))
-            ok, decrypted_hdr = decrypt_header(enc_bytes, bits, sid_hint, nonce_hint)
+            ok, decrypted_hdr = decrypt_header(enc_bytes, b_key, sid_hint, nonce_hint)
             if not ok:
                 if self.print_events:
                     logger.info(f"[{self.node_id}] RECV reject from={prev} reason=header_decrypt_failed")
@@ -989,11 +996,15 @@ class FieldBoundNode:
             if self.print_events: logger.info(f"[{self.node_id}] RECV reject from={prev} reason=bad_payload")
             return {"status": "reject", "reason": "bad_payload"}
 
+        # Extract msg_seq from authenticated header (P2-4: on wire)
+        wire_msg_seq = int(msg.get("msg_seq", 0))
+
         header = {
             "type": str(msg.get("type", "")),
             "field_profile_id": str(msg.get("field_profile_id", "")),
             "session_id": str(msg.get("session_id", "")),
             "nonce": int(msg.get("nonce", 0)),
+            "msg_seq": wire_msg_seq,
             "created_at_ms": int(created_at_ms),
             "expires_at_ms": int(expires_at_ms),
             "src_node_id": str(msg.get("src_node_id", "")),
@@ -1016,78 +1027,66 @@ class FieldBoundNode:
         replay_detected = False
         candidates_checked = 0
         
-        # We try every candidate. If healing is on, we also trying FORKING them.
         for sess in candidates:
             if not sess.is_valid(): continue
             candidates_checked += 1
             if sess.seen.contains(nonce): 
                 replay_detected = True
-                continue # Replay check per session
-            
-            base_seq = sess.in_seq + 1
-            
-            # 1. Sovereign Trial (Current State)
-            for offset in range(window_size + 1):
-                c_seq = base_seq + offset
-                aad = aad_with_epoch_anchor(base_aad, chain_hash=sess.chain_hash, seq=c_seq)
-                
-                b, r, a, t = self.decrypt_bytes(
-                    payload, session_id=sess.session_id, nonce=nonce, ephemeral_salt=sess.ephemeral_salt, 
-                    aad=aad, codec=sess.codec, ratchet_key=sess.ratchet_key
-                )
-                if b is not None:
-                    valid_decrypt = True
-                    winner_sess = sess
-                    blob_found, acks_found, seq_found = b, a, c_seq
-                    break
-            
-            if valid_decrypt: break
+                continue
 
-            # 2. Resonant Trial (Phantom Key / Fork)
+            # Strict-linear gap policy:
+            #   Accept if in_seq < msg_seq <= in_seq + window_size
+            #   Reject msg_seq <= in_seq (replay/reorder below horizon)
+            #   Reject msg_seq > in_seq + window_size (too far ahead)
+            if wire_msg_seq <= sess.in_seq:
+                replay_detected = True
+                continue
+            if wire_msg_seq > sess.in_seq + window_size:
+                # Too far ahead — reject (prevents DoS via huge gaps)
+                continue
+
+            # 1. Sovereign Trial: use wire msg_seq directly (no O(window) trial)
+            aad = aad_with_epoch_anchor(base_aad, chain_hash=sess.chain_hash, seq=wire_msg_seq)
+            
+            b, r, a, t = self.decrypt_bytes(
+                payload, session_id=sess.session_id, nonce=nonce, ephemeral_salt=sess.ephemeral_salt, 
+                msg_seq=wire_msg_seq, aad=aad, codec=sess.codec, ratchet_key=sess.ratchet_key
+            )
+            if b is not None:
+                valid_decrypt = True
+                winner_sess = sess
+                blob_found, acks_found, seq_found = b, a, wire_msg_seq
+                break
+            
+            # 2. Resonant Trial (Phantom Key / Fork) — multiverse healing
             if self.healing_mode == "multiverse":
-                # Limit active forks to 2 (User Request)
                 if len(self.timelines.get(prev, [])) >= 2:
                     if self.print_events:
                         logger.info(f"[{self.node_id}] MULTIVERSE: Skip fork (Limit 2 reached)")
                     continue
 
-                # Try to HEAL by fast-forwarding the Chain Hash for skipped packets
-                # We assume no payload dependency, so we can derive H_t from H_{t-n} + Seqs.
-                for offset in range(1, window_size + 1):
-                    c_seq = base_seq + offset
-                    
-                    # Fast-forward hash from base_seq to c_seq - 1
+                # Fast-forward chain hash for skipped packets (gaps)
+                gap_start = sess.in_seq + 1
+                if wire_msg_seq > gap_start:
                     phantom_hash = sess.chain_hash
-                    for skipped in range(base_seq, c_seq):
+                    for skipped in range(gap_start, wire_msg_seq):
                          phantom_hash = update_chain_hash(phantom_hash, skipped)
                     
-                    # Now try decrypt with proper phantom_hash
-                    aad_phantom = aad_with_epoch_anchor(base_aad, chain_hash=phantom_hash, seq=c_seq)
-                    
-                    # Note: We still use current ratchet_key. 
-                    # If Plasticity (Lattice Evolution) is required, we fail here unless backend is Frozen.
-                    # TODO: Simulate Lattice Evolution for Phantom Request? 
-                    # For now, we assume Frozen or "Slow Drift" where key is valid for window.
+                    aad_phantom = aad_with_epoch_anchor(base_aad, chain_hash=phantom_hash, seq=wire_msg_seq)
                     
                     b2, r2, a2, t2 = self.decrypt_bytes(
                         payload, session_id=sess.session_id, nonce=nonce, ephemeral_salt=sess.ephemeral_salt, 
-                        aad=aad_phantom, codec=sess.codec, ratchet_key=sess.ratchet_key
+                        msg_seq=wire_msg_seq, aad=aad_phantom, codec=sess.codec, ratchet_key=sess.ratchet_key
                     )
                     if b2 is not None:
-                        # SUCCESS!
                         recall_phantom = sess.clone()
-                        recall_phantom.chain_hash = phantom_hash # Fast-forwarded state
-                        # Evolve logic handles the *current* packet, but we missed evolution for skipped packets?
-                        # If backend=lattice, we are desynced in LATTICE state.
-                        # Ideally we call `_evolve_lattice(seed)` 'offset' times.
-                        # But we can't do that safely on shared lattice.
-                        # So this Healing only works for "Frozen" backend or "Robust" Neural Codec.
+                        recall_phantom.chain_hash = phantom_hash
                         
                         winner_sess = recall_phantom
-                        blob_found, acks_found, seq_found = b2, a2, c_seq
+                        blob_found, acks_found, seq_found = b2, a2, wire_msg_seq
                         valid_decrypt = True
                         if self.print_events:
-                            logger.info(f"[{self.node_id}] MULTIVERSE: Phantom Timeline Verified! (Seq {c_seq})")
+                            logger.info(f"[{self.node_id}] MULTIVERSE: Phantom Timeline Verified! (Seq {wire_msg_seq})")
                         break
             
             if valid_decrypt: break
@@ -1118,7 +1117,15 @@ class FieldBoundNode:
                 logger.info(f"[{self.node_id}] RESILIENCE: Gap Detected! {sess.in_seq} -> {seq_found} (Missed {gap})")
         
         sess.in_seq = seq_found
-        sess.chain_hash = update_chain_hash(sess.chain_hash, sess.in_seq)
+        # Fix 7: Transcript commitment on receive
+        ct_hash = hashlib.sha256(bytes(int(x) & 0xFF for x in payload)).digest()
+        header_hash = hashlib.sha256(base_aad).digest()
+        # Note: we need tag from the winning decrypt. Extract from payload frame.
+        _, tag_for_chain = unframe_payload(payload, max_ct_len=self.max_ct_len)
+        sess.chain_hash = update_chain_hash(
+            sess.chain_hash, sess.in_seq,
+            ct_hash=ct_hash, tag=tag_for_chain, header_hash=header_hash
+        )
 
         # Decode Content (Vocab or Text)
         if self.content_codec == "utf8":
@@ -1172,15 +1179,16 @@ class FieldBoundNode:
                     seed=int(seed_candidate),
                     embedding_dim=int(self.embedding_dim),
                     planes=int(self.planes),
-                    tau_frac=float(self.tau_frac),
                     n_angles=int(self.n_angles),
-                    scan_resolution=int(self.scan_resolution),
-                    threshold=float(self.threshold),
+                    threshold_p=int(self.threshold_p),
+                    threshold_q=int(self.threshold_q),
                     anchor_weight=float(self.anchor_weight),
+                    network_id=bytes(self.network_id),
                 )
+                candidate_b_key = hmac.new(self.pepper.encode("utf-8"), packbits(bits), hashlib.sha256).digest()
                 
                 ok, reason, hdr, pt = open_envelope(
-                    bits=bits,
+                    b_key=candidate_b_key,
                     blob=blob,
                     expected_field_profile_id=self.field_profile_id,
                     enforce_time=True,

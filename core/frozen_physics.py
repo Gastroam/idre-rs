@@ -22,19 +22,18 @@ def compute_fingerprint_bits_frozen_v12(
     seed: int,
     embedding_dim: int = 64,
     planes: int = 4,
-    tau_frac: float = 0.55,
     n_angles: int = 72,
-    scan_resolution: int = 50,
-    threshold: float = 0.5,
+    threshold_p: int = 1,
+    threshold_q: int = 2,
     anchor_weight: float = 80.0,
+    network_id: bytes = b"IDRE-DEFAULT",
 ) -> List[int]:
     """
     Deterministic fingerprint bits for the frozen backend.
 
-    Matches the logic in `scripts/hive_v12_node_server.py`:
-    - weights = unit_vector(seed) * anchor_weight
-    - for each locked plane: tau = projection_amp(weights) * tau_frac
-    - scan fingerprint bits
+    Fix 4: threshold now rational (threshold_p / threshold_q).
+    Fix 5: removed dead params (tau_frac, scan_resolution).
+    Fix 3: network_id for deployment-bound probes.
     """
     seed = int(seed)
     embedding_dim = int(embedding_dim)
@@ -43,20 +42,17 @@ def compute_fingerprint_bits_frozen_v12(
 
     bits: List[int] = []
     for plane_idx, (u, w) in enumerate(derive_locked_planes_v12(embedding_dim, planes)):
-        a = np.dot(np.asarray(u, dtype=np.int64).reshape(-1), ww)
-        b = np.dot(np.asarray(w, dtype=np.int64).reshape(-1), ww)
-        amp = abs(int(a)) + abs(int(b))
-        tau = max(int(amp * tau_frac), 1)
         bits.extend(
             scan_fingerprint_bits(
                 weights=ww,
                 bias=bias,
-                tau=tau,
                 u=u,
                 w=w,
                 n_angles=int(n_angles),
-                scan_resolution=int(scan_resolution),
-                threshold=float(threshold),
+                threshold_p=int(threshold_p),
+                threshold_q=int(threshold_q),
+                network_id=bytes(network_id),
             )
         )
     return bits
+
